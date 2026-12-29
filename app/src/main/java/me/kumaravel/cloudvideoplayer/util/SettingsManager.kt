@@ -9,17 +9,21 @@ import kotlinx.coroutines.flow.map
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
 
-class SettingsManager(private val context: Context) {
-    private val CONFIG_URL_KEY = stringPreferencesKey("movies_config_url")
+interface ConfigUrlStore {
+    val configUrl: Flow<String>
+    suspend fun saveConfigUrl(url: String)
+}
 
-    // Default to your current hardcoded URL
-    val configUrl: Flow<String> = context.dataStore.data.map { preferences ->
-        preferences[CONFIG_URL_KEY] ?: Constants.MOVIES_CONFIG_URL
+class SettingsManager(private val context: Context) : ConfigUrlStore {
+    private val configUrlKey = stringPreferencesKey("movies_config_url")
+
+    override val configUrl: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[configUrlKey] ?: Constants.MOVIES_CONFIG_URL
     }
 
-    suspend fun saveConfigUrl(url: String) {
+    override suspend fun saveConfigUrl(url: String) {
         context.dataStore.edit { preferences ->
-            preferences[CONFIG_URL_KEY] = url
+            preferences[configUrlKey] = url
         }
     }
 }

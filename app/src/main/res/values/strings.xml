@@ -1,3 +1,26 @@
 <resources>
     <string name="app_name">Cloud Video Player</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_back">Back</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save_reload">Save and Reload</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_open_settings">Open Settings</string>
+
+    <string name="state_loading">Loading…</string>
+    <string name="state_empty">No movies found</string>
+    <string name="state_needs_config">Set a movies JSON URL in Settings to get started.</string>
+    <string name="state_error_prefix">Error: %1$s</string>
+    <string name="state_playback_error">Unable to play this video.</string>
+
+    <string name="settings_title">Configuration URL</string>
+    <string name="settings_url_label">Enter JSON URL (http:// or https://)</string>
+    <string name="settings_url_invalid">Please enter a valid http:// or https:// URL.</string>
+    <string name="settings_clipboard_empty">Clipboard is empty.</string>
+    <string name="settings_qr_title">Send URL from Phone</string>
+    <string name="settings_qr_subtitle">Scan with your phone on the same Wi-Fi to paste the feed URL:</string>
+    <string name="settings_qr_unavailable">No local network address found to start the setup page.</string>
+    <string name="settings_qr_received">URL received! Saving and reloading…</string>
 </resources>
