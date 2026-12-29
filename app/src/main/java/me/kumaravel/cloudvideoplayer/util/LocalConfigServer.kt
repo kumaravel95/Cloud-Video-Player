@@ -14,11 +14,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Lightweight embedded HTTP server used only while SettingsScreen is open so users
- * can scan a QR code on their phone and submit a long feed URL to the TV.
+ * can scan a QR code on their phone to:
+ *  - Send a Cloud JSON URL (Data Source 1)
+ *  - Add a movie directly to Local Library (Data Source 2)
+ *  - View this device's Sync Key for LAN pairing
  */
 class LocalConfigServer(
     private val initialUrl: String,
-    private val onUrlReceived: (String) -> Unit
+    private val syncKey: String = "",
+    private val onUrlReceived: (String) -> Unit,
+    private val onLocalMovieReceived: ((title: String, url: String, poster: String?, description: String?, playlist: String?) -> Unit)? = null
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -124,16 +129,7 @@ class LocalConfigServer(
             }
 
             method == "POST" && path == "/save" -> {
-                val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, MAX_BODY_BYTES) ?: 0
-                val bodyBytes = ByteArray(contentLength)
-                var read = 0
-                while (read < contentLength) {
-                    val count = input.read(bodyBytes, read, contentLength - read)
-                    if (count <= 0) break
-                    read += count
-                }
-                val body = String(bodyBytes, 0, read, Charsets.UTF_8)
-                val form = LocalConfigHttp.parseFormUrlEncoded(body)
+                val form = readFormBody(input, headers)
                 if (!LocalConfigHttp.tokensMatch(token, form["t"])) {
                     writeResponse(
                         output,
@@ -158,7 +154,51 @@ class LocalConfigServer(
                     output,
                     200,
                     "OK",
-                    renderMessagePage("URL sent to Cloud Video Player! You can close this page.", isError = false)
+                    renderMessagePage("Cloud JSON URL sent to Cloud Video Player! You can close this page.", isError = false)
+                )
+            }
+
+            method == "POST" && path == "/add-movie" -> {
+                val form = readFormBody(input, headers)
+                if (!LocalConfigHttp.tokensMatch(token, form["t"])) {
+                    writeResponse(
+                        output,
+                        403,
+                        "Forbidden",
+                        renderMessagePage("Invalid session token. Please re-scan the QR code on your TV.", isError = true)
+                    )
+                    return
+                }
+                val title = form["title"].orEmpty().trim()
+                val movieUrl = form["url"].orEmpty().trim()
+                val poster = form["poster"]?.trim()?.takeIf { it.isNotBlank() }
+                val description = form["description"]?.trim()?.takeIf { it.isNotBlank() }
+                val playlist = form["playlist"]?.trim()?.takeIf { it.isNotBlank() }
+
+                if (title.isEmpty() || !UrlValidator.isValidHttpUrl(movieUrl)) {
+                    writeResponse(
+                        output,
+                        400,
+                        "Bad Request",
+                        renderFormPage(token, initialUrl, error = "Movie title and a valid http:// or https:// video URL are required.")
+                    )
+                    return
+                }
+                if (poster != null && !UrlValidator.isValidHttpUrl(poster)) {
+                    writeResponse(
+                        output,
+                        400,
+                        "Bad Request",
+                        renderFormPage(token, initialUrl, error = "Poster URL must be a valid http:// or https:// URL.")
+                    )
+                    return
+                }
+                onLocalMovieReceived?.invoke(title, movieUrl, poster, description, playlist)
+                writeResponse(
+                    output,
+                    200,
+                    "OK",
+                    renderMessagePage("Added \"$title\" to Local Library! You can go back to add another movie.", isError = false)
                 )
             }
 
@@ -170,6 +210,19 @@ class LocalConfigServer(
                 writeResponse(output, 404, "Not Found", renderMessagePage("Page not found.", isError = true))
             }
         }
+    }
+
+    private fun readFormBody(input: BufferedInputStream, headers: Map<String, String>): Map<String, String> {
+        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, MAX_BODY_BYTES) ?: 0
+        val bodyBytes = ByteArray(contentLength)
+        var read = 0
+        while (read < contentLength) {
+            val count = input.read(bodyBytes, read, contentLength - read)
+            if (count <= 0) break
+            read += count
+        }
+        val body = String(bodyBytes, 0, read, Charsets.UTF_8)
+        return LocalConfigHttp.parseFormUrlEncoded(body)
     }
 
     private fun readLineBounded(input: BufferedInputStream, maxBytes: Int): String? {
@@ -242,9 +295,45 @@ class LocalConfigServer(
     private fun renderFormPage(token: String, currentUrl: String, error: String?): String {
         val escapedUrl = LocalConfigHttp.escapeHtml(currentUrl)
         val escapedToken = LocalConfigHttp.escapeHtml(token)
+        val escapedKey = LocalConfigHttp.escapeHtml(syncKey)
         val errorHtml = error?.let {
             """<p class="error">${LocalConfigHttp.escapeHtml(it)}</p>"""
         }.orEmpty()
+        val syncKeyBlock = if (syncKey.isNotBlank()) {
+            """
+            <div class="card">
+              <h2>LAN Sync Key</h2>
+              <p>Enter this same key inside <strong>Settings → Local Library</strong> on your phone to auto-sync both ways:</p>
+              <div class="key">$escapedKey</div>
+            </div>
+            """.trimIndent()
+        } else {
+            ""
+        }
+        val addMovieBlock = if (onLocalMovieReceived != null) {
+            """
+            <div class="card">
+              <h2>2. Add Movie to Local Library</h2>
+              <p>Adds directly to this device's in-app Local Library (and syncs to paired devices on Wi-Fi).</p>
+              <form method="post" action="/add-movie">
+                <input type="hidden" name="t" value="$escapedToken" />
+                <label for="mtitle">Title (required)</label>
+                <input id="mtitle" name="title" type="text" required placeholder="Movie title" />
+                <label for="murl">Video URL (required)</label>
+                <input id="murl" name="url" type="url" required placeholder="https://example.com/video.mp4" />
+                <label for="mplaylist">Playlist / Folder (optional, e.g. Live TV / News)</label>
+                <input id="mplaylist" name="playlist" type="text" placeholder="Live TV / News" />
+                <label for="mposter">Poster URL (optional)</label>
+                <input id="mposter" name="poster" type="url" placeholder="https://example.com/poster.jpg" />
+                <label for="mdesc">Description (optional)</label>
+                <input id="mdesc" name="description" type="text" placeholder="Short description" />
+                <button type="submit">Add Movie to TV</button>
+              </form>
+            </div>
+            """.trimIndent()
+        } else {
+            ""
+        }
         return """
             <!doctype html>
             <html lang="en">
@@ -253,29 +342,34 @@ class LocalConfigServer(
               <meta name="viewport" content="width=device-width, initial-scale=1" />
               <title>Cloud Video Player Setup</title>
               <style>
-                body { font-family: system-ui, sans-serif; background: #121212; color: #fff; margin: 0; padding: 24px; display: flex; justify-content: center; }
-                .card { width: 100%; max-width: 480px; background: #1e1e1e; border-radius: 12px; padding: 24px; box-sizing: border-box; }
-                h1 { margin: 0 0 8px; font-size: 22px; }
-                p { color: #cfcfcf; font-size: 14px; line-height: 1.4; }
-                label { display: block; margin-top: 16px; font-size: 14px; color: #ddd; }
-                input[type="url"] { width: 100%; margin-top: 8px; padding: 12px; border-radius: 8px; border: 1px solid #444; background: #121212; color: #fff; font-size: 16px; box-sizing: border-box; }
-                input[type="url"]:focus { outline: none; border-color: #e50914; }
-                button { width: 100%; margin-top: 18px; padding: 13px; border: none; border-radius: 8px; background: #e50914; color: #fff; font-size: 16px; font-weight: 600; cursor: pointer; }
-                .error { color: #ff6b7a; margin-top: 10px; }
+                body { font-family: system-ui, sans-serif; background: #121212; color: #fff; margin: 0; padding: 20px; display: flex; flex-direction: column; align-items: center; gap: 16px; }
+                .card { width: 100%; max-width: 480px; background: #1e1e1e; border-radius: 12px; padding: 20px; box-sizing: border-box; }
+                h1 { margin: 0 0 4px; font-size: 22px; text-align: center; }
+                h2 { margin: 0 0 6px; font-size: 18px; }
+                p { color: #cfcfcf; font-size: 14px; line-height: 1.4; margin: 6px 0; }
+                label { display: block; margin-top: 12px; font-size: 13px; color: #ddd; }
+                input[type="url"], input[type="text"] { width: 100%; margin-top: 6px; padding: 11px; border-radius: 8px; border: 1px solid #444; background: #121212; color: #fff; font-size: 15px; box-sizing: border-box; }
+                input:focus { outline: none; border-color: #e50914; }
+                button { width: 100%; margin-top: 16px; padding: 12px; border: none; border-radius: 8px; background: #e50914; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
+                .key { margin-top: 10px; font-family: ui-monospace, monospace; font-size: 24px; letter-spacing: 4px; font-weight: 700; text-align: center; background: #121212; padding: 12px; border-radius: 8px; border: 1px solid #444; }
+                .error { color: #ff6b7a; margin-top: 8px; }
               </style>
             </head>
             <body>
+              <h1>Cloud Video Player</h1>
+              $errorHtml
+              $syncKeyBlock
               <div class="card">
-                <h1>Cloud Video Player</h1>
-                <p>Paste your movies JSON feed URL below to send it directly to your TV.</p>
+                <h2>1. Cloud JSON Feed URL</h2>
+                <p>Paste your hosted movies JSON URL below to send it to your TV.</p>
                 <form method="post" action="/save">
                   <input type="hidden" name="t" value="$escapedToken" />
                   <label for="url">JSON Feed URL</label>
                   <input id="url" name="url" type="url" required placeholder="https://example.com/movies.json" value="$escapedUrl" />
-                  $errorHtml
                   <button type="submit">Send to TV</button>
                 </form>
               </div>
+              $addMovieBlock
             </body>
             </html>
         """.trimIndent()
@@ -311,7 +405,7 @@ class LocalConfigServer(
         private const val SOCKET_TIMEOUT_MS = 5000
         private const val MAX_LINE_BYTES = 4096
         private const val MAX_HEADERS = 64
-        private const val MAX_BODY_BYTES = 8192
+        private const val MAX_BODY_BYTES = 16384
     }
 }
 

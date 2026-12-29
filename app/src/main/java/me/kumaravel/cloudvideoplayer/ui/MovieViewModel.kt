@@ -7,12 +7,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.serialization.SerializationException
 import me.kumaravel.cloudvideoplayer.data.model.Movie
 import me.kumaravel.cloudvideoplayer.data.repository.MovieRepository
 import me.kumaravel.cloudvideoplayer.util.ConfigUrlStore
+import me.kumaravel.cloudvideoplayer.util.DataSource
+import me.kumaravel.cloudvideoplayer.util.LocalLibraryStore
 import me.kumaravel.cloudvideoplayer.util.UrlValidator
 import retrofit2.HttpException
 import java.net.SocketTimeoutException
@@ -28,27 +32,60 @@ sealed class UIState {
 
 class MovieViewModel(
     private val repository: MovieRepository,
-    private val configUrlStore: ConfigUrlStore
+    private val configUrlStore: ConfigUrlStore,
+    private val localLibraryStore: LocalLibraryStore? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow<UIState>(UIState.Loading)
     val uiState: StateFlow<UIState> = _uiState.asStateFlow()
 
+    private val _activeSource = MutableStateFlow(DataSource.CLOUD_URL)
+    val activeSource: StateFlow<DataSource> = _activeSource.asStateFlow()
+
     private var fetchJob: Job? = null
     private var latestUrl: String? = null
 
     init {
+        val localFlow = localLibraryStore?.activeMoviesFlow ?: flowOf(emptyList())
         viewModelScope.launch {
-            configUrlStore.configUrl
-                .distinctUntilChanged()
-                .collect { url ->
-                    latestUrl = url
-                    fetchMovies(url)
+            combine(
+                configUrlStore.dataSource.distinctUntilChanged(),
+                configUrlStore.configUrl.distinctUntilChanged(),
+                localFlow.distinctUntilChanged()
+            ) { source, url, localMovies ->
+                Triple(source, url, localMovies)
+            }.collect { (source, url, localMovies) ->
+                val previousSource = _activeSource.value
+                val previousUrl = latestUrl
+                _activeSource.value = source
+                latestUrl = url
+
+                when (source) {
+                    DataSource.LOCAL_LIBRARY -> {
+                        fetchJob?.cancel()
+                        _uiState.value = if (localMovies.isEmpty()) {
+                            UIState.Empty
+                        } else {
+                            UIState.Success(localMovies)
+                        }
+                    }
+
+                    DataSource.CLOUD_URL -> {
+                        val shouldFetch = previousSource != DataSource.CLOUD_URL ||
+                            previousUrl != url
+                        if (shouldFetch) {
+                            fetchMovies(url)
+                        }
+                    }
                 }
+            }
         }
     }
 
     fun fetchMovies(url: String? = latestUrl) {
+        if (_activeSource.value == DataSource.LOCAL_LIBRARY) {
+            return
+        }
         fetchJob?.cancel()
         fetchJob = viewModelScope.launch {
             val targetUrl = url?.trim()
