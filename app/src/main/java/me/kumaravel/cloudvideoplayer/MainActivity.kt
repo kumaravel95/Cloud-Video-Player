@@ -14,6 +14,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import me.kumaravel.cloudvideoplayer.ui.MovieViewModel
@@ -23,6 +24,8 @@ import me.kumaravel.cloudvideoplayer.ui.screens.PlayerScreen
 import me.kumaravel.cloudvideoplayer.ui.screens.SearchScreen
 import me.kumaravel.cloudvideoplayer.ui.screens.SettingsScreen
 import me.kumaravel.cloudvideoplayer.ui.theme.CloudVideoPlayerTheme
+import me.kumaravel.cloudvideoplayer.util.CloudImportHelper
+import me.kumaravel.cloudvideoplayer.util.CloudImportResult
 import me.kumaravel.cloudvideoplayer.util.DataSource
 import me.kumaravel.cloudvideoplayer.util.PlaylistBrowser
 import me.kumaravel.cloudvideoplayer.util.UrlValidator
@@ -62,6 +65,8 @@ private fun decodeRouteUrl(encoded: String): String {
 }
 
 class MainActivity : ComponentActivity() {
+    private var localSyncJob: kotlinx.coroutines.Job? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -90,7 +95,7 @@ class MainActivity : ComponentActivity() {
                             queueHolder = app.playbackQueueHolder,
                             onRefresh = {
                                 if (activeSource == DataSource.LOCAL_LIBRARY) {
-                                    app.lanSyncManager.syncNow()
+                                    syncLocalLibraryWithOptionalCloudImport(app)
                                 } else {
                                     app.m3uRepository.clearCache()
                                     viewModel.fetchMovies()
@@ -122,6 +127,7 @@ class MainActivity : ComponentActivity() {
                             m3uRepository = app.m3uRepository,
                             queueHolder = app.playbackQueueHolder,
                             progressMap = progressMap,
+                            allowLocalM3u = activeSource == DataSource.LOCAL_LIBRARY,
                             onMovieClick = { movie, queue ->
                                 app.playbackQueueHolder.setQueue(queue)
                                 navController.navigate(
@@ -141,8 +147,10 @@ class MainActivity : ComponentActivity() {
                         SettingsScreen(
                             settingsManager = app.settingsManager,
                             localLibraryStore = app.localLibraryStore,
+                            localM3uStore = app.localM3uStore,
                             lanSyncManager = app.lanSyncManager,
                             movieRepository = app.movieRepository,
+                            m3uRepository = app.m3uRepository,
                             onBack = {
                                 navController.popBackStack()
                             }
@@ -179,6 +187,36 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleDeepLink(intent, application as CloudVideoPlayerApp)
+    }
+
+    private fun syncLocalLibraryWithOptionalCloudImport(app: CloudVideoPlayerApp) {
+        if (localSyncJob?.isActive == true) return
+        localSyncJob = lifecycleScope.launch {
+            val cloudUrl = app.settingsManager.configUrl.first()
+            val result = CloudImportHelper.importIfConfigured(
+                cloudUrl = cloudUrl,
+                fetchMovies = { app.movieRepository.getMovies(it) },
+                importMovies = { app.localLibraryStore.importFromMovies(it) }
+            )
+            when (result) {
+                CloudImportResult.NotConfigured -> Unit
+                is CloudImportResult.Imported -> {
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.local_import_result, result.addedCount),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                is CloudImportResult.Failed -> {
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.local_import_failed, result.message),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            app.lanSyncManager.syncNow()
+        }
     }
 
     private fun handleDeepLink(intent: Intent?, app: CloudVideoPlayerApp) {

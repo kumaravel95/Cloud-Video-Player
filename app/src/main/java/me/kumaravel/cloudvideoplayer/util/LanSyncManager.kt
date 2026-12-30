@@ -88,7 +88,8 @@ class LanSyncManager(
     context: Context,
     private val settingsManager: SettingsManager,
     private val localLibraryStore: LocalLibraryStore,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val localM3uStore: LocalM3uStore? = null
 ) {
     private val appContext = context.applicationContext
     private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -254,9 +255,33 @@ class LanSyncManager(
             peerMap[peer.serviceName] = peer.copy(deviceName = remotePayload.deviceName)
             publishPeers()
             localLibraryStore.mergeRemote(remotePayload.movies)
+            fetchMissingLocalM3uFiles(peer, keyHash)
             return true
         }
         return false
+    }
+
+    private suspend fun fetchMissingLocalM3uFiles(peer: SyncPeer, keyHash: String) {
+        val store = localM3uStore ?: return
+        val entries = localLibraryStore.getAllEntries()
+        val missingIds = entries
+            .filter { !it.deleted }
+            .mapNotNull { LocalM3uUrl.extractId(it.url) }
+            .distinct()
+            .filter { !store.exists(it) }
+
+        for (id in missingIds) {
+            val fileResp = getBytesOverLanSocket(
+                host = peer.host,
+                port = peer.port,
+                path = "/sync/m3u/$id",
+                syncKeyHash = keyHash,
+                maxBytes = LocalM3uUrl.MAX_PLAYLIST_BYTES
+            ) ?: continue
+            if (fileResp.statusCode == 200 && fileResp.bytes.isNotEmpty()) {
+                runCatching { store.saveBytes(id, fileResp.bytes) }
+            }
+        }
     }
 
     private fun startSyncServer(): Int {
@@ -370,6 +395,21 @@ class LanSyncManager(
                 _status.value = SyncStatus.Synced(maxOf(1, peerMap.size), System.currentTimeMillis())
             }
 
+            method == "GET" && path.startsWith("/sync/m3u/") -> {
+                val id = path.removePrefix("/sync/m3u/")
+                val store = localM3uStore
+                val bytes = if (store != null && LocalM3uUrl.isValidId(id)) {
+                    store.readBytes(id)
+                } else {
+                    null
+                }
+                if (bytes != null) {
+                    writeBytesResponse(output, 200, "OK", "text/plain; charset=utf-8", bytes)
+                } else {
+                    writeJsonResponse(output, 404, "Not Found", """{"error":"not_found"}""")
+                }
+            }
+
             else -> {
                 writeJsonResponse(output, 404, "Not Found", """{"error":"not_found"}""")
             }
@@ -377,6 +417,67 @@ class LanSyncManager(
     }
 
     private data class RawHttpResponse(val statusCode: Int, val body: String)
+    private data class RawBytesResponse(val statusCode: Int, val bytes: ByteArray)
+
+    private fun getBytesOverLanSocket(
+        host: String,
+        port: Int,
+        path: String,
+        syncKeyHash: String,
+        maxBytes: Int
+    ): RawBytesResponse? {
+        if (!LocalSyncProtocol.isAllowedLanHost(host)) return null
+        return runCatching {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                socket.soTimeout = SOCKET_TIMEOUT_MS
+
+                val out = socket.getOutputStream()
+                val reqHeaders = buildString {
+                    append("GET $path HTTP/1.1\r\n")
+                    append("Host: $host:$port\r\n")
+                    append("X-Sync-Key: $syncKeyHash\r\n")
+                    append("Connection: close\r\n")
+                    append("\r\n")
+                }.toByteArray(Charsets.UTF_8)
+                out.write(reqHeaders)
+                out.flush()
+
+                val input = BufferedInputStream(socket.getInputStream())
+                val statusLine = readLineBounded(input, MAX_LINE_BYTES) ?: return null
+                val statusCode = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: return null
+
+                var contentLength = -1
+                var count = 0
+                while (count < MAX_HEADERS) {
+                    val line = readLineBounded(input, MAX_LINE_BYTES) ?: break
+                    if (line.isEmpty()) break
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        val name = line.substring(0, colon).trim().lowercase()
+                        if (name == "content-length") {
+                            contentLength = line.substring(colon + 1).trim().toIntOrNull() ?: -1
+                        }
+                    }
+                    count++
+                }
+
+                if (contentLength > maxBytes) return null
+                val respOut = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                val maxRead = if (contentLength >= 0) contentLength else maxBytes
+                while (total < maxRead) {
+                    val toRead = minOf(buf.size, maxRead - total)
+                    val n = input.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    respOut.write(buf, 0, n)
+                    total += n
+                }
+                RawBytesResponse(statusCode, respOut.toByteArray())
+            }
+        }.getOrNull()
+    }
 
     private fun postJsonOverLanSocket(
         host: String,
@@ -456,10 +557,19 @@ class LanSyncManager(
     }
 
     private fun writeJsonResponse(output: OutputStream, code: Int, text: String, jsonBody: String) {
-        val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+        writeBytesResponse(output, code, text, "application/json; charset=utf-8", jsonBody.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun writeBytesResponse(
+        output: OutputStream,
+        code: Int,
+        text: String,
+        contentType: String,
+        bytes: ByteArray
+    ) {
         val headers = buildString {
             append("HTTP/1.1 $code $text\r\n")
-            append("Content-Type: application/json; charset=utf-8\r\n")
+            append("Content-Type: $contentType\r\n")
             append("Content-Length: ${bytes.size}\r\n")
             append("Connection: close\r\n")
             append("\r\n")

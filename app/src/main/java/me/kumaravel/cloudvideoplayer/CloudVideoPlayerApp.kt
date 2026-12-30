@@ -12,8 +12,10 @@ import me.kumaravel.cloudvideoplayer.ui.MovieViewModelFactory
 import me.kumaravel.cloudvideoplayer.util.Constants
 import me.kumaravel.cloudvideoplayer.util.DataStoreLocalLibraryStore
 import me.kumaravel.cloudvideoplayer.util.DataStorePlaybackProgressStore
+import me.kumaravel.cloudvideoplayer.util.FileLocalM3uStore
 import me.kumaravel.cloudvideoplayer.util.LanSyncManager
 import me.kumaravel.cloudvideoplayer.util.LocalLibraryStore
+import me.kumaravel.cloudvideoplayer.util.LocalM3uStore
 import me.kumaravel.cloudvideoplayer.util.PlaybackProgressStore
 import me.kumaravel.cloudvideoplayer.util.PlaybackQueueHolder
 import me.kumaravel.cloudvideoplayer.util.SettingsManager
@@ -22,6 +24,7 @@ import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 class CloudVideoPlayerApp : Application() {
@@ -37,6 +40,9 @@ class CloudVideoPlayerApp : Application() {
     val playbackQueueHolder: PlaybackQueueHolder = PlaybackQueueHolder()
 
     lateinit var localLibraryStore: LocalLibraryStore
+        private set
+
+    lateinit var localM3uStore: LocalM3uStore
         private set
 
     lateinit var lanSyncManager: LanSyncManager
@@ -80,15 +86,17 @@ class CloudVideoPlayerApp : Application() {
         settingsManager = SettingsManager(applicationContext)
         playbackProgressStore = DataStorePlaybackProgressStore(applicationContext)
         localLibraryStore = DataStoreLocalLibraryStore(applicationContext)
+        localM3uStore = FileLocalM3uStore(File(applicationContext.filesDir, "local_m3u"))
         lanSyncManager = LanSyncManager(
             context = applicationContext,
             settingsManager = settingsManager,
             localLibraryStore = localLibraryStore,
-            scope = applicationScope
+            scope = applicationScope,
+            localM3uStore = localM3uStore
         )
         val movieApi = retrofit.create(MovieApi::class.java)
         movieRepository = MovieRepository(movieApi, settingsManager)
-        m3uRepository = M3uRepository(okHttpClient)
+        m3uRepository = M3uRepository(okHttpClient, localM3uStore)
         movieViewModelFactory = MovieViewModelFactory(movieRepository, settingsManager, localLibraryStore)
     }
 }

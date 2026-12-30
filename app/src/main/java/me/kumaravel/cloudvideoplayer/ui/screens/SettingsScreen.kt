@@ -1,11 +1,18 @@
 package me.kumaravel.cloudvideoplayer.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,6 +47,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -51,23 +59,31 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import me.kumaravel.cloudvideoplayer.R
+import me.kumaravel.cloudvideoplayer.data.repository.M3uRepository
 import me.kumaravel.cloudvideoplayer.data.repository.MovieRepository
 import me.kumaravel.cloudvideoplayer.ui.components.AppButton
 import me.kumaravel.cloudvideoplayer.ui.components.AppOutlinedButton
 import me.kumaravel.cloudvideoplayer.ui.components.AppText
 import me.kumaravel.cloudvideoplayer.ui.theme.LocalIsTv
+import me.kumaravel.cloudvideoplayer.util.CloudImportHelper
+import me.kumaravel.cloudvideoplayer.util.CloudImportResult
 import me.kumaravel.cloudvideoplayer.util.DataSource
 import me.kumaravel.cloudvideoplayer.util.LanSyncManager
 import me.kumaravel.cloudvideoplayer.util.LocalConfigServer
 import me.kumaravel.cloudvideoplayer.util.LocalLibraryStore
+import me.kumaravel.cloudvideoplayer.util.LocalM3uStore
+import me.kumaravel.cloudvideoplayer.util.LocalM3uUrl
 import me.kumaravel.cloudvideoplayer.util.LocalMovie
+import me.kumaravel.cloudvideoplayer.util.M3uParser
 import me.kumaravel.cloudvideoplayer.util.QrCodeGenerator
 import me.kumaravel.cloudvideoplayer.util.StreamMimeType
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import me.kumaravel.cloudvideoplayer.util.SettingsManager
 import me.kumaravel.cloudvideoplayer.util.SyncPeer
 import me.kumaravel.cloudvideoplayer.util.SyncStatus
@@ -77,8 +93,10 @@ import me.kumaravel.cloudvideoplayer.util.UrlValidator
 fun SettingsScreen(
     settingsManager: SettingsManager,
     localLibraryStore: LocalLibraryStore,
+    localM3uStore: LocalM3uStore,
     lanSyncManager: LanSyncManager,
     movieRepository: MovieRepository,
+    m3uRepository: M3uRepository,
     onBack: () -> Unit
 ) {
     val activeSource by settingsManager.dataSource.collectAsState(initial = DataSource.CLOUD_URL)
@@ -107,9 +125,11 @@ fun SettingsScreen(
     var serverUnavailable by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val initialFocusRequester = remember { FocusRequester() }
     val isTv = LocalIsTv.current
+    val isLocalSource = activeSource == DataSource.LOCAL_LIBRARY
 
     val invalidUrlMessage = stringResource(R.string.settings_url_invalid)
     val clipboardEmptyMessage = stringResource(R.string.settings_clipboard_empty)
@@ -117,6 +137,100 @@ fun SettingsScreen(
     val phoneSavedMessage = stringResource(R.string.settings_qr_received)
     val importResultTemplate = stringResource(R.string.local_import_result)
     val importFailedTemplate = stringResource(R.string.local_import_failed)
+    val m3uLoadedTemplate = stringResource(R.string.local_m3u_loaded)
+    val m3uFailedTemplate = stringResource(R.string.local_m3u_failed)
+    val m3uEmptyMessage = stringResource(R.string.local_m3u_empty)
+    val m3uNoPickerMessage = stringResource(R.string.local_m3u_no_picker)
+
+    suspend fun storeLocalM3uPlaylist(
+        title: String,
+        playlist: String?,
+        bytes: ByteArray
+    ): Result<Int> {
+        return runCatching {
+            if (bytes.size > LocalM3uUrl.MAX_PLAYLIST_BYTES) {
+                throw IllegalArgumentException("Playlist file is too large (over 5 MB).")
+            }
+            val text = bytes.toString(Charsets.UTF_8)
+            val channels = M3uParser.parse(text)
+            if (channels.isEmpty()) {
+                throw IllegalArgumentException(m3uEmptyMessage)
+            }
+            val id = UUID.randomUUID().toString()
+            withContext(Dispatchers.IO) {
+                localM3uStore.saveBytes(id, bytes)
+            }
+            val count = channels.size
+            localLibraryStore.upsertMovie(
+                id = null,
+                title = title.trim().ifBlank { "Local Playlist" },
+                url = LocalM3uUrl.buildUrl(id),
+                description = "$count channel${if (count == 1) "" else "s"} · Local .m3u file",
+                playlist = playlist?.trim()?.takeIf { it.isNotBlank() }
+            )
+            count
+        }
+    }
+
+    val m3uFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        isImporting = true
+        importMessage = null
+        scope.launch {
+            try {
+                val (fileName, fileBytes) = withContext(Dispatchers.IO) {
+                    var displayName: String? = null
+                    context.contentResolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (nameIdx >= 0) displayName = cursor.getString(nameIdx)
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                                val size = cursor.getLong(sizeIdx)
+                                if (size > LocalM3uUrl.MAX_PLAYLIST_BYTES) {
+                                    throw IllegalArgumentException("Playlist file is too large (over 5 MB).")
+                                }
+                            }
+                        }
+                    }
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        LocalM3uUrl.readBoundedBytes(stream, LocalM3uUrl.MAX_PLAYLIST_BYTES)
+                    } ?: throw IllegalArgumentException("Could not read selected file.")
+                    displayName to bytes
+                }
+                val playlistTitle = LocalM3uUrl.titleFromFileName(fileName)
+                val result = storeLocalM3uPlaylist(
+                    title = playlistTitle,
+                    playlist = null,
+                    bytes = fileBytes
+                )
+                importMessage = result.fold(
+                    onSuccess = { count -> m3uLoadedTemplate.format(playlistTitle, count) },
+                    onFailure = { err -> m3uFailedTemplate.format(err.message ?: "Unknown error") }
+                )
+            } catch (e: Exception) {
+                importMessage = m3uFailedTemplate.format(e.message ?: "Unknown error")
+            } finally {
+                isImporting = false
+            }
+        }
+    }
+
+    fun openM3uFilePicker() {
+        try {
+            m3uFilePicker.launch(arrayOf("*/*"))
+        } catch (_: ActivityNotFoundException) {
+            importMessage = m3uNoPickerMessage
+        }
+    }
 
     fun saveCloudUrlAndClose(urlToSave: String) {
         val trimmed = urlToSave.trim()
@@ -168,13 +282,46 @@ fun SettingsScreen(
         importMessage = null
         scope.launch {
             try {
-                val fetched = movieRepository.getMovies(cloudUrl)
-                val added = localLibraryStore.importFromMovies(fetched)
-                importMessage = importResultTemplate.format(added)
-            } catch (e: Exception) {
-                importMessage = importFailedTemplate.format(e.message ?: "Unknown error")
+                val result = CloudImportHelper.importIfConfigured(
+                    cloudUrl = cloudUrl,
+                    fetchMovies = { movieRepository.getMovies(it) },
+                    importMovies = { localLibraryStore.importFromMovies(it) }
+                )
+                importMessage = when (result) {
+                    CloudImportResult.NotConfigured -> importFailedTemplate.format("Set a valid Cloud JSON URL first.")
+                    is CloudImportResult.Imported -> importResultTemplate.format(result.addedCount)
+                    is CloudImportResult.Failed -> importFailedTemplate.format(result.message)
+                }
             } finally {
                 isImporting = false
+            }
+        }
+    }
+
+    fun syncNowWithOptionalImport() {
+        if (isImporting) return
+        val cloudUrl = urlText.trim()
+        if (UrlValidator.isPlaceholderOrBlank(cloudUrl) || !UrlValidator.isValidHttpUrl(cloudUrl)) {
+            lanSyncManager.syncNow()
+            return
+        }
+        isImporting = true
+        importMessage = null
+        scope.launch {
+            try {
+                val result = CloudImportHelper.importIfConfigured(
+                    cloudUrl = cloudUrl,
+                    fetchMovies = { movieRepository.getMovies(it) },
+                    importMovies = { localLibraryStore.importFromMovies(it) }
+                )
+                importMessage = when (result) {
+                    CloudImportResult.NotConfigured -> null
+                    is CloudImportResult.Imported -> importResultTemplate.format(result.addedCount)
+                    is CloudImportResult.Failed -> importFailedTemplate.format(result.message)
+                }
+            } finally {
+                isImporting = false
+                lanSyncManager.syncNow()
             }
         }
     }
@@ -189,11 +336,27 @@ fun SettingsScreen(
         }
     }
 
-    // Restart embedded setup server when initialized or sync key changes so phone sees latest key.
-    DisposableEffect(isInitialized, syncKeyText.takeIf { it.length >= 4 }) {
+    // Restart embedded setup server when initialized, sync key, or data source changes.
+    DisposableEffect(isInitialized, syncKeyText.takeIf { it.length >= 4 }, isLocalSource) {
         if (!isInitialized) {
             return@DisposableEffect onDispose { }
         }
+        val m3uUploadHandler: ((String, String?, String?, ByteArray) -> Result<Int>)? =
+            if (isLocalSource) {
+                { title, playlist, _, bytes ->
+                    val res = runBlocking {
+                        storeLocalM3uPlaylist(title = title, playlist = playlist, bytes = bytes)
+                    }
+                    res.onSuccess { count ->
+                        scope.launch {
+                            phoneNotice = m3uLoadedTemplate.format(title, count)
+                        }
+                    }
+                    res
+                }
+            } else {
+                null
+            }
         val server = LocalConfigServer(
             initialUrl = urlText,
             syncKey = syncKeyText.trim().uppercase(),
@@ -219,7 +382,8 @@ fun SettingsScreen(
                     )
                     phoneNotice = "Added \"$title\" to Local Library!"
                 }
-            }
+            },
+            onLocalM3uReceived = m3uUploadHandler
         )
         scope.launch {
             val startedUrl = withContext(Dispatchers.IO) { server.start() }
@@ -381,7 +545,7 @@ fun SettingsScreen(
                             syncKeyIsError = false
                         },
                         onApplySyncKey = ::applySyncKey,
-                        onSyncNow = { lanSyncManager.syncNow() },
+                        onSyncNow = ::syncNowWithOptionalImport,
                         onAddMovieClick = {
                             editingMovie = null
                             showMovieForm = true
@@ -391,8 +555,15 @@ fun SettingsScreen(
                             showMovieForm = true
                         },
                         onDeleteMovieClick = { movie ->
-                            scope.launch { localLibraryStore.deleteMovie(movie.id) }
+                            scope.launch {
+                                LocalM3uUrl.extractId(movie.url)?.let { id ->
+                                    withContext(Dispatchers.IO) { localM3uStore.delete(id) }
+                                    m3uRepository.invalidate(movie.url)
+                                }
+                                localLibraryStore.deleteMovie(movie.id)
+                            }
                         },
+                        onLoadM3uFileClick = ::openM3uFilePicker,
                         onImportCloudClick = ::importFromCloud,
                         onSaveMovie = { id, title, url, poster, desc, playlist ->
                             scope.launch {
@@ -502,6 +673,7 @@ private fun CloudSourceSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LocalLibrarySection(
     deviceName: String,
@@ -519,6 +691,7 @@ private fun LocalLibrarySection(
     onApplySyncKey: () -> Unit,
     onSyncNow: () -> Unit,
     onAddMovieClick: () -> Unit,
+    onLoadM3uFileClick: () -> Unit,
     onEditMovieClick: (LocalMovie) -> Unit,
     onDeleteMovieClick: (LocalMovie) -> Unit,
     onImportCloudClick: () -> Unit,
@@ -618,7 +791,7 @@ private fun LocalLibrarySection(
             AppButton(onClick = onApplySyncKey) {
                 AppText(text = stringResource(R.string.action_apply_key))
             }
-            AppOutlinedButton(onClick = onSyncNow) {
+            AppOutlinedButton(onClick = onSyncNow, enabled = !isImporting) {
                 AppText(text = stringResource(R.string.action_sync_now))
             }
         }
@@ -640,9 +813,19 @@ private fun LocalLibrarySection(
             fontWeight = FontWeight.SemiBold
         )
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             AppButton(onClick = onAddMovieClick) {
                 AppText(text = "+ ${stringResource(R.string.action_add_movie)}")
+            }
+            AppOutlinedButton(onClick = onLoadM3uFileClick, enabled = !isImporting) {
+                AppText(
+                    text = if (isImporting) "Loading…" else stringResource(R.string.action_load_m3u_file),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             AppOutlinedButton(onClick = onImportCloudClick, enabled = !isImporting) {
                 AppText(
@@ -688,8 +871,11 @@ private fun LocalLibrarySection(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            val isLocalM3u = LocalM3uUrl.isLocalM3uUrl(movie.url)
                             val tags = buildList {
-                                if (StreamMimeType.isM3uPlaylistUrl(movie.url)) {
+                                if (isLocalM3u) {
+                                    add("LOCAL M3U")
+                                } else if (StreamMimeType.isM3uPlaylistUrl(movie.url)) {
                                     add("M3U PLAYLIST")
                                 } else if (StreamMimeType.isLiveStream(movie.url)) {
                                     add("LIVE")
@@ -705,7 +891,12 @@ private fun LocalLibrarySection(
                                 overflow = TextOverflow.Ellipsis
                             )
                             AppText(
-                                text = movie.url,
+                                text = if (isLocalM3u) {
+                                    movie.description?.takeIf { it.isNotBlank() }
+                                        ?: stringResource(R.string.local_m3u_subtitle)
+                                } else {
+                                    movie.url
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -741,6 +932,7 @@ private fun MovieEditorCard(
     var description by remember(existing?.id) { mutableStateOf(existing?.description.orEmpty()) }
     var error by remember(existing?.id) { mutableStateOf<String?>(null) }
 
+    val isLocalM3u = existing != null && LocalM3uUrl.isLocalM3uUrl(existing.url)
     val missingTitleMsg = stringResource(R.string.movie_form_error_title)
     val invalidUrlMsg = stringResource(R.string.settings_url_invalid)
 
@@ -772,17 +964,28 @@ private fun MovieEditorCard(
             label = { Text(text = stringResource(R.string.movie_form_title_label)) },
             singleLine = true
         )
-        OutlinedTextField(
-            value = url,
-            onValueChange = {
-                url = it
-                error = null
-            },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text(text = stringResource(R.string.movie_form_url_label)) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
-        )
+        if (isLocalM3u) {
+            OutlinedTextField(
+                value = stringResource(R.string.local_m3u_subtitle),
+                onValueChange = {},
+                modifier = Modifier.fillMaxWidth(),
+                enabled = false,
+                label = { Text(text = stringResource(R.string.local_m3u_managed_label)) },
+                singleLine = true
+            )
+        } else {
+            OutlinedTextField(
+                value = url,
+                onValueChange = {
+                    url = it
+                    error = null
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text(text = stringResource(R.string.movie_form_url_label)) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+            )
+        }
         OutlinedTextField(
             value = playlist,
             onValueChange = { playlist = it },
@@ -820,11 +1023,11 @@ private fun MovieEditorCard(
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             AppButton(onClick = {
                 val cleanTitle = title.trim()
-                val cleanUrl = url.trim()
+                val cleanUrl = if (isLocalM3u) existing!!.url else url.trim()
                 val cleanPoster = poster.trim().takeIf { it.isNotBlank() }
                 when {
                     cleanTitle.isEmpty() -> error = missingTitleMsg
-                    !UrlValidator.isValidHttpUrl(cleanUrl) -> error = invalidUrlMsg
+                    !isLocalM3u && !UrlValidator.isValidHttpUrl(cleanUrl) -> error = invalidUrlMsg
                     cleanPoster != null && !UrlValidator.isValidHttpUrl(cleanPoster) -> error = "Poster URL must be a valid http:// or https:// URL."
                     else -> onSave(
                         existing?.id,

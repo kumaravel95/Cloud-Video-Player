@@ -127,7 +127,7 @@ fun HomeScreen(
     val isInsideM3u = activeM3uUrl != null
     val isInsidePlaylist = isInsideM3u || activeFolderPath.isNotEmpty()
 
-    LaunchedEffect(activeM3uUrl, m3uReloadToken) {
+    LaunchedEffect(activeM3uUrl, m3uReloadToken, activeSource) {
         val url = activeM3uUrl ?: return@LaunchedEffect
         val repo = m3uRepository
         if (repo == null) {
@@ -136,7 +136,11 @@ fun HomeScreen(
         }
         m3uLoadState = M3uLoadState.Loading
         try {
-            val channels = repo.fetchPlaylist(url, forceRefresh = m3uReloadToken > 0)
+            val channels = repo.fetchPlaylist(
+                url = url,
+                forceRefresh = m3uReloadToken > 0,
+                allowLocal = activeSource == DataSource.LOCAL_LIBRARY
+            )
             m3uLoadState = M3uLoadState.Loaded(channels)
         } catch (e: Exception) {
             m3uLoadState = M3uLoadState.Error(e.message?.takeIf { it.isNotBlank() } ?: "Could not load playlist.")

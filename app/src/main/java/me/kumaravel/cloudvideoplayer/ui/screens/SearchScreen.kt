@@ -84,6 +84,7 @@ fun SearchScreen(
     m3uRepository: M3uRepository,
     queueHolder: PlaybackQueueHolder,
     progressMap: Map<String, PlaybackProgress>,
+    allowLocalM3u: Boolean = false,
     onMovieClick: (Movie, List<Movie>) -> Unit,
     onBack: () -> Unit
 ) {
@@ -101,7 +102,7 @@ fun SearchScreen(
     val listState = rememberLazyListState()
 
     // Index direct items immediately, then append channels from every external .m3u playlist.
-    LaunchedEffect(feedMovies) {
+    LaunchedEffect(feedMovies, allowLocalM3u) {
         val directItems = feedMovies
             .filter { !StreamMimeType.isM3uPlaylistUrl(it.url) }
             .map { SearchableItem(movie = it, sourceLabel = it.playlist) }
@@ -116,7 +117,10 @@ fun SearchScreen(
             val combined = directItems.toMutableList()
             for (playlistEntry in m3uEntries) {
                 val fetched = runCatching {
-                    m3uRepository.fetchPlaylist(playlistEntry.url)
+                    m3uRepository.fetchPlaylist(
+                        url = playlistEntry.url,
+                        allowLocal = allowLocalM3u
+                    )
                 }.getOrDefault(emptyList())
 
                 combined.addAll(

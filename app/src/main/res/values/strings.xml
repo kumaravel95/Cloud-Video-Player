@@ -12,6 +12,7 @@
     <string name="action_paste">Paste</string>
     <string name="action_open_settings">Open Settings</string>
     <string name="action_add_movie">Add Movie</string>
+    <string name="action_load_m3u_file">Load .m3u File</string>
     <string name="action_edit">Edit</string>
     <string name="action_delete">Delete</string>
     <string name="action_import_cloud">Import from Cloud URL</string>
@@ -56,6 +57,12 @@
     <string name="local_movies_empty">No local movies yet. Tap Add Movie or scan the QR code from your phone.</string>
     <string name="local_import_result">Imported %1$d movie(s) from Cloud URL.</string>
     <string name="local_import_failed">Could not import from Cloud URL: %1$s</string>
+    <string name="local_m3u_loaded">Loaded \"%1$s\" (%2$d channel(s)) into Local Library.</string>
+    <string name="local_m3u_failed">Could not load .m3u file: %1$s</string>
+    <string name="local_m3u_empty">No playable http/https streams found in this .m3u file.</string>
+    <string name="local_m3u_no_picker">No file picker found on this device. Scan the QR code to upload your .m3u file from your phone or computer.</string>
+    <string name="local_m3u_subtitle">Local .m3u file</string>
+    <string name="local_m3u_managed_label">Source: Local .m3u file (managed by app)</string>
 
     <string name="movie_form_add_title">Add Local Movie</string>
     <string name="movie_form_edit_title">Edit Local Movie</string>

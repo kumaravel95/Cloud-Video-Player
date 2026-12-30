@@ -31,4 +31,12 @@ class LocalConfigHttpTest {
             LocalConfigHttp.escapeHtml("<script>\"x\"'&")
         )
     }
+
+    @Test
+    fun formatsJsonStatusSafely() {
+        assertEquals(
+            """{"ok":true,"message":"Loaded \"Tamil\" (5 channel(s))\nOK"}""",
+            LocalConfigHttp.jsonStatus(true, "Loaded \"Tamil\" (5 channel(s))\nOK")
+        )
+    }
 }

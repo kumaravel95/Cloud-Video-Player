@@ -23,7 +23,8 @@ class LocalConfigServer(
     private val initialUrl: String,
     private val syncKey: String = "",
     private val onUrlReceived: (String) -> Unit,
-    private val onLocalMovieReceived: ((title: String, url: String, poster: String?, description: String?, playlist: String?) -> Unit)? = null
+    private val onLocalMovieReceived: ((title: String, url: String, poster: String?, description: String?, playlist: String?) -> Unit)? = null,
+    private val onLocalM3uReceived: ((title: String, playlist: String?, fileName: String?, contentBytes: ByteArray) -> Result<Int>)? = null
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -202,6 +203,76 @@ class LocalConfigServer(
                 )
             }
 
+            method == "POST" && path == "/upload-m3u" -> {
+                val queryParams = LocalConfigHttp.parseFormUrlEncoded(query)
+                if (!LocalConfigHttp.tokensMatch(token, queryParams["t"])) {
+                    writeJsonResponse(
+                        output,
+                        403,
+                        "Forbidden",
+                        LocalConfigHttp.jsonStatus(false, "Invalid session token. Please re-scan the QR code on your TV.")
+                    )
+                    return
+                }
+                val handler = onLocalM3uReceived
+                if (handler == null) {
+                    writeJsonResponse(
+                        output,
+                        403,
+                        "Forbidden",
+                        LocalConfigHttp.jsonStatus(false, "Local .m3u upload is only available in Local Library mode.")
+                    )
+                    return
+                }
+                val contentLength = headers["content-length"]?.toIntOrNull() ?: -1
+                if (contentLength <= 0) {
+                    writeJsonResponse(
+                        output,
+                        400,
+                        "Bad Request",
+                        LocalConfigHttp.jsonStatus(false, "Please select a non-empty .m3u file.")
+                    )
+                    return
+                }
+                if (contentLength > LocalM3uUrl.MAX_PLAYLIST_BYTES) {
+                    writeJsonResponse(
+                        output,
+                        413,
+                        "Payload Too Large",
+                        LocalConfigHttp.jsonStatus(false, "Playlist file is too large (over 5 MB).")
+                    )
+                    return
+                }
+                val bodyBytes = readExactBytes(input, contentLength)
+                val fileName = queryParams["filename"]?.trim()?.takeIf { it.isNotBlank() }
+                val rawTitle = queryParams["title"]?.trim()?.takeIf { it.isNotBlank() }
+                    ?: LocalM3uUrl.titleFromFileName(fileName)
+                val playlist = queryParams["playlist"]?.trim()?.takeIf { it.isNotBlank() }
+
+                val result = handler(rawTitle, playlist, fileName, bodyBytes)
+                result.fold(
+                    onSuccess = { count ->
+                        writeJsonResponse(
+                            output,
+                            200,
+                            "OK",
+                            LocalConfigHttp.jsonStatus(
+                                true,
+                                "Loaded \"$rawTitle\" ($count channel${if (count == 1) "" else "s"}) into Local Library!"
+                            )
+                        )
+                    },
+                    onFailure = { err ->
+                        writeJsonResponse(
+                            output,
+                            400,
+                            "Bad Request",
+                            LocalConfigHttp.jsonStatus(false, err.message ?: "Could not load .m3u file.")
+                        )
+                    }
+                )
+            }
+
             method != "GET" && method != "POST" -> {
                 writeResponse(output, 405, "Method Not Allowed", renderMessagePage("Method not allowed.", isError = true))
             }
@@ -214,6 +285,12 @@ class LocalConfigServer(
 
     private fun readFormBody(input: BufferedInputStream, headers: Map<String, String>): Map<String, String> {
         val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, MAX_BODY_BYTES) ?: 0
+        val bodyBytes = readExactBytes(input, contentLength)
+        val body = String(bodyBytes, Charsets.UTF_8)
+        return LocalConfigHttp.parseFormUrlEncoded(body)
+    }
+
+    private fun readExactBytes(input: BufferedInputStream, contentLength: Int): ByteArray {
         val bodyBytes = ByteArray(contentLength)
         var read = 0
         while (read < contentLength) {
@@ -221,8 +298,7 @@ class LocalConfigServer(
             if (count <= 0) break
             read += count
         }
-        val body = String(bodyBytes, 0, read, Charsets.UTF_8)
-        return LocalConfigHttp.parseFormUrlEncoded(body)
+        return if (read == contentLength) bodyBytes else bodyBytes.copyOf(read)
     }
 
     private fun readLineBounded(input: BufferedInputStream, maxBytes: Int): String? {
@@ -239,10 +315,23 @@ class LocalConfigServer(
     }
 
     private fun writeResponse(output: OutputStream, statusCode: Int, statusText: String, html: String) {
-        val bytes = html.toByteArray(Charsets.UTF_8)
+        writeRawResponse(output, statusCode, statusText, "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun writeJsonResponse(output: OutputStream, statusCode: Int, statusText: String, json: String) {
+        writeRawResponse(output, statusCode, statusText, "application/json; charset=utf-8", json.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun writeRawResponse(
+        output: OutputStream,
+        statusCode: Int,
+        statusText: String,
+        contentType: String,
+        bytes: ByteArray
+    ) {
         val headers = buildString {
             append("HTTP/1.1 $statusCode $statusText\r\n")
-            append("Content-Type: text/html; charset=utf-8\r\n")
+            append("Content-Type: $contentType\r\n")
             append("Content-Length: ${bytes.size}\r\n")
             append("Connection: close\r\n")
             append("Cache-Control: no-store\r\n")
@@ -334,6 +423,74 @@ class LocalConfigServer(
         } else {
             ""
         }
+        val uploadM3uBlock = if (onLocalM3uReceived != null) {
+            """
+            <div class="card">
+              <h2>Upload .m3u File to Local Library</h2>
+              <p>Select a local .m3u playlist file (up to 5 MB) to load it directly into your TV's Local Library.</p>
+              <form id="m3uForm">
+                <label for="m3ufile">.m3u File (required)</label>
+                <input id="m3ufile" type="file" accept=".m3u,.m3u8,audio/x-mpegurl,audio/mpegurl,text/plain" required />
+                <label for="m3utitle">Playlist Name (optional, defaults to filename)</label>
+                <input id="m3utitle" type="text" placeholder="My IPTV Channels" />
+                <label for="m3uplaylist">Folder (optional, e.g. Live TV)</label>
+                <input id="m3uplaylist" type="text" placeholder="Live TV" />
+                <button type="submit" id="m3uBtn">Upload .m3u to TV</button>
+                <p id="m3uStatus" style="margin-top:10px;"></p>
+              </form>
+              <script>
+                document.getElementById('m3uForm').addEventListener('submit', async function(e) {
+                  e.preventDefault();
+                  var fileInput = document.getElementById('m3ufile');
+                  var statusEl = document.getElementById('m3uStatus');
+                  var btn = document.getElementById('m3uBtn');
+                  var file = fileInput.files && fileInput.files[0];
+                  if (!file) {
+                    statusEl.style.color = '#ff6b7a';
+                    statusEl.textContent = 'Please select a .m3u file first.';
+                    return;
+                  }
+                  if (file.size > ${LocalM3uUrl.MAX_PLAYLIST_BYTES}) {
+                    statusEl.style.color = '#ff6b7a';
+                    statusEl.textContent = 'File is too large (max 5 MB).';
+                    return;
+                  }
+                  btn.disabled = true;
+                  statusEl.style.color = '#cfcfcf';
+                  statusEl.textContent = 'Uploading…';
+                  try {
+                    var params = new URLSearchParams();
+                    params.set('t', '$escapedToken');
+                    params.set('filename', file.name || 'playlist.m3u');
+                    var titleVal = document.getElementById('m3utitle').value.trim();
+                    var plVal = document.getElementById('m3uplaylist').value.trim();
+                    if (titleVal) params.set('title', titleVal);
+                    if (plVal) params.set('playlist', plVal);
+                    var resp = await fetch('/upload-m3u?' + params.toString(), {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/octet-stream' },
+                      body: file
+                    });
+                    var data = await resp.json();
+                    statusEl.style.color = data.ok ? '#6ee7b7' : '#ff6b7a';
+                    statusEl.textContent = data.message || (data.ok ? 'Uploaded!' : 'Upload failed.');
+                    if (data.ok) {
+                      fileInput.value = '';
+                      document.getElementById('m3utitle').value = '';
+                    }
+                  } catch (err) {
+                    statusEl.style.color = '#ff6b7a';
+                    statusEl.textContent = 'Upload failed: ' + err.message;
+                  } finally {
+                    btn.disabled = false;
+                  }
+                });
+              </script>
+            </div>
+            """.trimIndent()
+        } else {
+            ""
+        }
         return """
             <!doctype html>
             <html lang="en">
@@ -348,9 +505,10 @@ class LocalConfigServer(
                 h2 { margin: 0 0 6px; font-size: 18px; }
                 p { color: #cfcfcf; font-size: 14px; line-height: 1.4; margin: 6px 0; }
                 label { display: block; margin-top: 12px; font-size: 13px; color: #ddd; }
-                input[type="url"], input[type="text"] { width: 100%; margin-top: 6px; padding: 11px; border-radius: 8px; border: 1px solid #444; background: #121212; color: #fff; font-size: 15px; box-sizing: border-box; }
+                input[type="url"], input[type="text"], input[type="file"] { width: 100%; margin-top: 6px; padding: 11px; border-radius: 8px; border: 1px solid #444; background: #121212; color: #fff; font-size: 15px; box-sizing: border-box; }
                 input:focus { outline: none; border-color: #e50914; }
                 button { width: 100%; margin-top: 16px; padding: 12px; border: none; border-radius: 8px; background: #e50914; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
+                button:disabled { opacity: 0.6; cursor: default; }
                 .key { margin-top: 10px; font-family: ui-monospace, monospace; font-size: 24px; letter-spacing: 4px; font-weight: 700; text-align: center; background: #121212; padding: 12px; border-radius: 8px; border: 1px solid #444; }
                 .error { color: #ff6b7a; margin-top: 8px; }
               </style>
@@ -359,6 +517,7 @@ class LocalConfigServer(
               <h1>Cloud Video Player</h1>
               $errorHtml
               $syncKeyBlock
+              $uploadM3uBlock
               <div class="card">
                 <h2>1. Cloud JSON Feed URL</h2>
                 <p>Paste your hosted movies JSON URL below to send it to your TV.</p>
@@ -440,5 +599,22 @@ object LocalConfigHttp {
             .replace(">", "&gt;")
             .replace("\"", "&quot;")
             .replace("'", "&#39;")
+    }
+
+    fun escapeJson(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (ch.code < 0x20) append("\\u%04x".format(ch.code)) else append(ch)
+            }
+        }
+    }
+
+    fun jsonStatus(ok: Boolean, message: String): String {
+        return """{"ok":$ok,"message":"${escapeJson(message)}"}"""
     }
 }
